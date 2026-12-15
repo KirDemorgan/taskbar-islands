@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, Context, DispatchPhase, Div,
     Entity, FocusHandle, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Point, Render, ScrollEvent, Stateful, StatefulInteractiveElement, Styled, StyledImage,
@@ -19,8 +19,11 @@ use crate::slider::{SliderTrack, slider};
 use crate::theme::{self, color};
 
 pub const WIDTH: f32 = 340.0;
-pub const HEIGHT: f32 = 500.0;
-const HERO_HEIGHT: f32 = 300.0;
+pub const HEIGHT: f32 = 482.0;
+const COVER_SIZE: f32 = 176.0;
+const PLAY_SIZE: f32 = 64.0;
+const SKIP_SIZE: f32 = 52.0;
+const GLOW_LIGHTNESS: f32 = 0.22;
 const RADIUS: f32 = 24.0;
 const PADDING: f32 = 22.0;
 const TICK: Duration = Duration::from_millis(500);
@@ -246,12 +249,12 @@ impl Render for PlayerPopup {
                 }
                 body.push(controls(&now, cx).into_any_element());
                 body.push(self.volume_row(volume, cx).into_any_element());
-                card(tint, hero(cover, &now, tint).into_any_element(), body)
+                card(tint, hero(cover, &now).into_any_element(), body)
             }
             None => card(
                 tint,
                 div()
-                    .h(px(HERO_HEIGHT))
+                    .flex_1()
                     .flex()
                     .items_center()
                     .justify_center()
@@ -355,111 +358,98 @@ impl PlayerPopup {
 }
 
 fn card(tint: Hsla, hero: AnyElement, body: Vec<AnyElement>) -> gpui::Div {
+    let glow = linear_gradient(
+        180.0,
+        linear_color_stop(Hsla { l: GLOW_LIGHTNESS, ..tint }, 0.0),
+        linear_color_stop(tint, 0.65),
+    );
+
     div()
         .relative()
         .size_full()
         .rounded(px(RADIUS))
         .overflow_hidden()
-        .bg(tint)
+        .bg(glow)
         .border_1()
         .border_color(color(theme::EDGE))
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .flex()
-                .flex_col()
-                .child(hero)
-                .child(
-                    div()
-                        .flex_1()
-                        .px(px(PADDING))
-                        .pt(px(16.0))
-                        .pb(px(PADDING))
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .children(body),
-                ),
-        )
+        .px(px(PADDING))
+        .pt(px(18.0))
+        .pb(px(PADDING))
+        .flex()
+        .flex_col()
+        .gap(px(18.0))
+        .child(hero)
+        .children(body)
 }
 
-/// The cover fills the top of the card and fades into the panel, with the
-/// track info laid over the faded part.
-fn hero(cover: Option<Arc<Image>>, now: &NowPlaying, tint: Hsla) -> impl IntoElement {
-    let fade = linear_gradient(
-        180.0,
-        linear_color_stop(tint.opacity(0.0), 0.0),
-        linear_color_stop(tint, 1.0),
-    );
+fn hero(cover: Option<Arc<Image>>, now: &NowPlaying) -> impl IntoElement {
     let line = |text: String, size: f32, tint: u32| {
         div()
             .w_full()
             .truncate()
+            .text_center()
             .text_size(px(size))
             .text_color(color(tint))
             .child(text)
     };
-
-    div()
-        .relative()
-        .w_full()
-        .h(px(HERO_HEIGHT))
-        .flex_none()
+    let artwork = div()
+        .size(px(COVER_SIZE))
+        .rounded(px(18.0))
+        .overflow_hidden()
+        .bg(color(theme::STRONG))
+        .shadow(vec![BoxShadow {
+            color: Hsla::black().opacity(0.45),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }])
         .children(cover.map(|cover| {
             img(cover)
-                .absolute()
-                .inset_0()
-                .size_full()
+                .size(px(COVER_SIZE))
+                .rounded(px(18.0))
                 .object_fit(ObjectFit::Cover)
-        }))
+        }));
+
+    div()
+        .flex()
+        .flex_col()
+        .items_center()
         .child(
-            div()
-                .absolute()
-                .left_0()
-                .right_0()
-                .bottom_0()
-                .h(px(HERO_HEIGHT * 0.55))
-                .bg(fade),
+            line(now.app_name.to_uppercase(), 10.0, theme::FAINT)
+                .font_weight(FontWeight::BOLD)
+                .mb(px(14.0)),
         )
+        .child(artwork)
         .child(
-            div()
-                .absolute()
-                .left(px(PADDING))
-                .right(px(PADDING))
-                .bottom(px(10.0))
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    line(now.app_name.to_uppercase(), 10.0, theme::MUTED)
-                        .font_weight(FontWeight::BOLD),
-                )
-                .child(line(now.title.clone(), 22.0, theme::TEXT).font_weight(FontWeight::BOLD))
-                .child(line(now.artist.clone(), 14.0, theme::SOFT)),
+            line(now.title.clone(), 20.0, theme::TEXT)
+                .font_weight(FontWeight::BOLD)
+                .mt(px(18.0)),
         )
+        .child(line(now.artist.clone(), 14.0, theme::SOFT).mt(px(2.0)))
 }
 
+/// Shuffle and repeat are left out when the player does not let other apps
+/// change them, so the main buttons stay together instead of leaving holes.
 fn controls(now: &NowPlaying, cx: &mut Context<PlayerPopup>) -> impl IntoElement {
-    let shuffle = toggle_button("shuffle", theme::icon::SHUFFLE, now.shuffle).on_click(
-        cx.listener(|popup, _, _, cx| popup.player.update(cx, |player, cx| player.toggle_shuffle(cx))),
-    );
-    let repeat_icon = match now.repeat {
-        Some(Repeat::Track) => theme::icon::REPEAT_ONE,
-        _ => theme::icon::REPEAT,
-    };
-    let repeat = toggle_button(
-        "repeat",
-        repeat_icon,
-        now.repeat.map(|mode| mode != Repeat::Off),
-    )
-    .on_click(cx.listener(|popup, _, _, cx| {
-        popup.player.update(cx, |player, cx| player.cycle_repeat(cx))
-    }));
+    let shuffle = now.shuffle.map(|active| {
+        toggle_button("shuffle", theme::icon::SHUFFLE, active).on_click(cx.listener(
+            |popup, _, _, cx| popup.player.update(cx, |player, cx| player.toggle_shuffle(cx)),
+        ))
+    });
+    let repeat = now.repeat.map(|mode| {
+        let icon = match mode {
+            Repeat::Track => theme::icon::REPEAT_ONE,
+            _ => theme::icon::REPEAT,
+        };
+        toggle_button("repeat", icon, mode != Repeat::Off).on_click(cx.listener(
+            |popup, _, _, cx| popup.player.update(cx, |player, cx| player.cycle_repeat(cx)),
+        ))
+    });
 
     let play = div()
         .id("toggle")
-        .size(px(56.0))
+        .size(px(PLAY_SIZE))
         .rounded_full()
         .flex()
         .items_center()
@@ -470,7 +460,7 @@ fn controls(now: &NowPlaying, cx: &mut Context<PlayerPopup>) -> impl IntoElement
         .cursor_pointer()
         .child(glyph(
             if now.playing { theme::icon::PAUSE } else { theme::icon::PLAY },
-            22.0,
+            30.0,
             theme::ON_SELECTED,
         ))
         .on_click(cx.listener(|popup, _, _, cx| {
@@ -480,27 +470,27 @@ fn controls(now: &NowPlaying, cx: &mut Context<PlayerPopup>) -> impl IntoElement
     div()
         .flex()
         .items_center()
-        .justify_between()
-        .px(px(4.0))
-        .child(shuffle)
+        .justify_center()
+        .gap(px(if shuffle.is_some() || repeat.is_some() { 10.0 } else { 26.0 }))
+        .children(shuffle)
         .child(
-            round_button("previous", theme::icon::PREVIOUS, 44.0, 22.0).on_click(cx.listener(
+            round_button("previous", theme::icon::PREVIOUS).on_click(cx.listener(
                 |popup, _, _, cx| popup.player.update(cx, |player, _| player.previous()),
             )),
         )
         .child(play)
         .child(
-            round_button("next", theme::icon::NEXT, 44.0, 22.0).on_click(cx.listener(
+            round_button("next", theme::icon::NEXT).on_click(cx.listener(
                 |popup, _, _, cx| popup.player.update(cx, |player, _| player.next()),
             )),
         )
-        .child(repeat)
+        .children(repeat)
 }
 
-fn round_button(id: &'static str, icon: &'static str, diameter: f32, glyph_size: f32) -> Stateful<Div> {
+fn round_button(id: &'static str, icon: &'static str) -> Stateful<Div> {
     div()
         .id(id)
-        .size(px(diameter))
+        .size(px(SKIP_SIZE))
         .rounded_full()
         .flex()
         .items_center()
@@ -508,41 +498,29 @@ fn round_button(id: &'static str, icon: &'static str, diameter: f32, glyph_size:
         .hover(|style| style.bg(color(theme::STRONG)))
         .active(|style| style.bg(color(theme::TRACK)))
         .cursor_pointer()
-        .child(glyph(icon, glyph_size, theme::TEXT))
+        .child(glyph(icon, 30.0, theme::TEXT))
 }
 
-/// Shuffle and repeat: dimmed when off, hidden-but-spaced when the player does
-/// not let other apps change them.
-fn toggle_button(id: &'static str, icon: &'static str, state: Option<bool>) -> Stateful<Div> {
-    let tint = match state {
-        Some(true) => theme::TEXT,
-        Some(false) => theme::FAINT,
-        None => theme::CLEAR,
-    };
-    let button = div()
+fn toggle_button(id: &'static str, icon: &'static str, active: bool) -> Stateful<Div> {
+    div()
         .id(id)
-        .size(px(36.0))
+        .relative()
+        .size(px(44.0))
         .rounded_full()
         .flex()
         .items_center()
         .justify_center()
-        .child(glyph(icon, 17.0, tint))
-        .children((state == Some(true)).then(|| {
+        .hover(|style| style.bg(color(theme::STRONG)))
+        .cursor_pointer()
+        .child(glyph(icon, 20.0, if active { theme::TEXT } else { theme::FAINT }))
+        .children(active.then(|| {
             div()
                 .absolute()
-                .bottom(px(2.0))
+                .bottom(px(4.0))
                 .size(px(4.0))
                 .rounded_full()
                 .bg(color(theme::TEXT))
-        }));
-    if state.is_some() {
-        button
-            .relative()
-            .hover(|style| style.bg(color(theme::STRONG)))
-            .cursor_pointer()
-    } else {
-        button
-    }
+        }))
 }
 
 fn glyph(icon: &'static str, size: f32, tint: u32) -> impl IntoElement {

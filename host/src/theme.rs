@@ -15,7 +15,6 @@ pub const SELECTED: u32 = 0xffffffe0;
 pub const ON_SELECTED: u32 = 0x000000ff;
 
 pub const SOFT: u32 = 0xffffffc8;
-pub const CLEAR: u32 = 0xffffff00;
 pub const PRESSED: u32 = 0xffffffb0;
 pub const EDGE: u32 = 0xffffff14;
 pub const PANEL_BASE: u32 = 0x101014ff;
