@@ -48,7 +48,7 @@ pub struct PlayerPopup {
     progress_track: SliderTrack,
     volume_track: SliderTrack,
     drag: Option<Drag>,
-    closing: bool,
+    closing_since: Option<Instant>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -121,16 +121,16 @@ impl PlayerPopup {
             progress_track: SliderTrack::default(),
             volume_track: SliderTrack::default(),
             drag: None,
-            closing: false,
+            closing_since: None,
             _subscriptions: subscriptions,
         }
     }
 
     pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.closing {
+        if self.closing_since.is_some() {
             return;
         }
-        self.closing = true;
+        self.closing_since = Some(Instant::now());
         self.closed_at.set(Some(Instant::now()));
         cx.notify();
         cx.spawn_in(window, async move |_, cx| {
@@ -138,6 +138,20 @@ impl PlayerPopup {
             let _ = cx.update(|window, _| window.remove_window());
         })
         .detach();
+    }
+
+    /// The exit is driven from here rather than by a second animation element:
+    /// swapping the wrapper would change the element ids below it and restart
+    /// the track animation of the cover, which shows up as a jerk.
+    fn leaving_progress(&self, window: &mut Window) -> f32 {
+        let Some(since) = self.closing_since else {
+            return 0.0;
+        };
+        let linear = (since.elapsed().as_secs_f32() / theme::EXIT.as_secs_f32()).min(1.0);
+        if linear < 1.0 {
+            window.request_animation_frame();
+        }
+        quadratic(linear)
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -244,7 +258,8 @@ impl PlayerPopup {
 }
 
 impl Render for PlayerPopup {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let leaving = self.leaving_progress(window);
         let player = self.player.read(cx);
         let now = player.now().cloned();
         let progress = player.progress();
@@ -287,19 +302,14 @@ impl Render for PlayerPopup {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(|popup, event, _, cx| popup.on_scroll(event, cx)))
-            .child(if self.closing {
-                card.with_animation(
-                    "exit",
-                    Animation::new(theme::EXIT).with_easing(quadratic),
-                    |card, delta| card.opacity(1.0 - delta).mt(px(8.0 * delta)),
-                )
-            } else {
-                card.with_animation(
-                    "enter",
-                    Animation::new(theme::ENTER).with_easing(ease_out_quint()),
-                    |card, delta| card.opacity(delta).mt(px(8.0 * (1.0 - delta))),
-                )
-            })
+            .child(card.with_animation(
+                "enter",
+                Animation::new(theme::ENTER).with_easing(ease_out_quint()),
+                move |card, delta| {
+                    let shown = delta * (1.0 - leaving);
+                    card.opacity(shown).mt(px(8.0 * (1.0 - shown)))
+                },
+            ))
             .children(self.drag_listener(cx))
     }
 }
