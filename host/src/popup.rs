@@ -6,30 +6,44 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle,
     FontWeight, Image, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    MouseDownEvent, ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent,
+    DispatchPhase, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent,
     StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
     WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
-    ease_out_quint, img, linear_color_stop, linear_gradient, point, px, rgba, size,
+    canvas, ease_out_quint, img, linear_color_stop, linear_gradient, point, px, rgba, size,
 };
 
 use crate::media::NowPlaying;
+use crate::slider::{SliderTrack, slider};
 use crate::player::Player;
 use crate::theme::{self, color};
 
 pub const WIDTH: f32 = 340.0;
 pub const HEIGHT: f32 = 318.0;
 const PADDING: f32 = 18.0;
-const BAR_WIDTH: f32 = WIDTH - PADDING * 2.0;
 const VOLUME_ICON_SPACE: f32 = 30.0;
 const VOLUME_LABEL_SPACE: f32 = 44.0;
-const VOLUME_BAR_WIDTH: f32 = BAR_WIDTH - VOLUME_ICON_SPACE - VOLUME_LABEL_SPACE;
 const TICK: Duration = Duration::from_millis(500);
 const SCROLL_LINE: f32 = 20.0;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Target {
+    Progress,
+    Volume,
+}
+
+#[derive(Clone, Copy)]
+struct Drag {
+    target: Target,
+    fraction: f32,
+}
 
 pub struct PlayerPopup {
     player: Entity<Player>,
     focus: FocusHandle,
     closed_at: Rc<Cell<Option<Instant>>>,
+    progress_track: SliderTrack,
+    volume_track: SliderTrack,
+    drag: Option<Drag>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -101,6 +115,9 @@ impl PlayerPopup {
             player,
             focus,
             closed_at,
+            progress_track: SliderTrack::default(),
+            volume_track: SliderTrack::default(),
+            drag: None,
             _subscriptions: subscriptions,
         }
     }
@@ -126,6 +143,83 @@ impl PlayerPopup {
         }
     }
 
+    fn track(&self, target: Target) -> &SliderTrack {
+        match target {
+            Target::Progress => &self.progress_track,
+            Target::Volume => &self.volume_track,
+        }
+    }
+
+    fn start_drag(&mut self, target: Target, position: Point<Pixels>, cx: &mut Context<Self>) {
+        self.drag = Some(Drag {
+            target,
+            fraction: 0.0,
+        });
+        self.drag_to(position, cx);
+    }
+
+    fn drag_to(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag else {
+            return;
+        };
+        let Some(fraction) = self.track(drag.target).fraction_at(position) else {
+            return;
+        };
+        self.drag = Some(Drag { fraction, ..drag });
+        if drag.target == Target::Volume {
+            self.player
+                .update(cx, |player, cx| player.set_volume(fraction, cx));
+        }
+        cx.notify();
+    }
+
+    /// Seeking is committed on release: players restart buffering on every
+    /// seek, so sending one per mouse move would stutter.
+    fn end_drag(&mut self, cx: &mut Context<Self>) {
+        let Some(drag) = self.drag.take() else {
+            return;
+        };
+        if drag.target == Target::Progress {
+            self.player
+                .update(cx, |player, cx| player.seek_to_fraction(drag.fraction, cx));
+        }
+        cx.notify();
+    }
+
+    fn dragged(&self, target: Target) -> Option<f32> {
+        self.drag
+            .filter(|drag| drag.target == target)
+            .map(|drag| drag.fraction)
+    }
+
+    /// While a slider is held, pointer events are taken from the whole window,
+    /// so the drag keeps going when the cursor leaves the slider.
+    fn drag_listener(&self, cx: &mut Context<Self>) -> Option<impl IntoElement> {
+        self.drag?;
+        let popup = cx.entity();
+        Some(
+            canvas(
+                |_, _, _| {},
+                move |_, _, window, _| {
+                    let on_move = popup.clone();
+                    window.on_mouse_event(move |event: &MouseMoveEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture {
+                            on_move.update(cx, |popup, cx| popup.drag_to(event.position, cx));
+                        }
+                    });
+                    let on_up = popup.clone();
+                    window.on_mouse_event(move |event: &MouseUpEvent, phase, _, cx| {
+                        if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                            on_up.update(cx, |popup, cx| popup.end_drag(cx));
+                        }
+                    });
+                },
+            )
+            .absolute()
+            .size_full(),
+        )
+    }
+
     fn on_scroll(&mut self, event: &ScrollEvent, cx: &mut Context<Self>) {
         let delta = event.delta.pixel_delta(px(SCROLL_LINE)).y / px(SCROLL_LINE);
         if delta != 0.0 {
@@ -149,11 +243,11 @@ impl Render for PlayerPopup {
                 let playing = now.playing;
                 let mut content = vec![header(cover, &now).into_any_element()];
                 if let Some((position, duration)) = progress {
-                    content.push(progress_section(position, duration, cx).into_any_element());
+                    content.push(self.progress_section(position, duration, cx).into_any_element());
                 }
                 content.push(controls(playing, cx).into_any_element());
                 if let Some(level) = volume {
-                    content.push(volume_row(level, cx).into_any_element());
+                    content.push(self.volume_row(level, cx).into_any_element());
                 }
                 card(backdrop, content)
             }
@@ -183,6 +277,95 @@ impl Render for PlayerPopup {
                 Animation::new(theme::ENTER).with_easing(ease_out_quint()),
                 |card, delta| card.opacity(delta).mt(px(8.0 * (1.0 - delta))),
             ))
+            .children(self.drag_listener(cx))
+    }
+}
+
+impl PlayerPopup {
+    fn progress_section(
+        &self,
+        position: Duration,
+        duration: Duration,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let reported = if duration.is_zero() {
+            0.0
+        } else {
+            position.as_secs_f32() / duration.as_secs_f32()
+        };
+        let dragged = self.dragged(Target::Progress);
+        let fraction = dragged.unwrap_or(reported);
+        let shown = match dragged {
+            Some(fraction) => duration.mul_f32(fraction),
+            None => position,
+        };
+        let remaining = duration.saturating_sub(shown);
+
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(4.0))
+            .child(slider(
+                "progress",
+                fraction,
+                &self.progress_track,
+                dragged.is_some(),
+                cx.listener(|popup, event: &MouseDownEvent, _, cx| {
+                    popup.start_drag(Target::Progress, event.position, cx)
+                }),
+            ))
+            .child(
+                div()
+                    .flex()
+                    .justify_between()
+                    .text_size(px(11.0))
+                    .text_color(color(theme::FAINT))
+                    .child(format_time(shown))
+                    .child(format!("-{}", format_time(remaining))),
+            )
+    }
+
+    fn volume_row(&self, level: f32, cx: &mut Context<Self>) -> impl IntoElement {
+        let dragged = self.dragged(Target::Volume);
+        let level = dragged.unwrap_or(level);
+        let icon = if level <= 0.0 {
+            theme::ICON_MUTE
+        } else {
+            theme::ICON_VOLUME
+        };
+
+        div()
+            .flex()
+            .items_center()
+            .child(
+                div()
+                    .w(px(VOLUME_ICON_SPACE))
+                    .flex_none()
+                    .font_family(theme::ICON_FONT)
+                    .text_size(px(14.0))
+                    .text_color(color(theme::MUTED))
+                    .child(icon),
+            )
+            .child(
+                div().flex_1().child(slider(
+                    "volume",
+                    level,
+                    &self.volume_track,
+                    dragged.is_some(),
+                    cx.listener(|popup, event: &MouseDownEvent, _, cx| {
+                        popup.start_drag(Target::Volume, event.position, cx)
+                    }),
+                )),
+            )
+            .child(
+                div()
+                    .w(px(VOLUME_LABEL_SPACE))
+                    .flex_none()
+                    .text_right()
+                    .text_size(px(11.0))
+                    .text_color(color(theme::FAINT))
+                    .child(format!("{}%", (level * 100.0).round() as i32)),
+            )
     }
 }
 
@@ -264,44 +447,6 @@ fn header(cover: Option<Arc<Image>>, now: &NowPlaying) -> impl IntoElement {
     )
 }
 
-fn progress_section(
-    position: Duration,
-    duration: Duration,
-    cx: &mut Context<PlayerPopup>,
-) -> impl IntoElement {
-    let fraction = if duration.is_zero() {
-        0.0
-    } else {
-        position.as_secs_f32() / duration.as_secs_f32()
-    };
-    let remaining = duration.saturating_sub(position);
-
-    div()
-        .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(slider(
-            "progress",
-            fraction,
-            BAR_WIDTH,
-            cx.listener(|popup, event: &MouseDownEvent, _, cx| {
-                let fraction = (f32::from(event.position.x) - PADDING) / BAR_WIDTH;
-                popup
-                    .player
-                    .update(cx, |player, cx| player.seek_to_fraction(fraction, cx));
-            }),
-        ))
-        .child(
-            div()
-                .flex()
-                .justify_between()
-                .text_size(px(11.0))
-                .text_color(color(theme::FAINT))
-                .child(format_time(position))
-                .child(format!("-{}", format_time(remaining))),
-        )
-}
-
 fn controls(playing: bool, cx: &mut Context<PlayerPopup>) -> impl IntoElement {
     let button = |id: &'static str, icon: &'static str, diameter: f32, primary: bool| {
         div()
@@ -361,79 +506,6 @@ impl PrimaryButton for gpui::Stateful<gpui::Div> {
                 .hover(|style| style.bg(color(theme::STRONG)))
         }
     }
-}
-
-fn volume_row(level: f32, cx: &mut Context<PlayerPopup>) -> impl IntoElement {
-    let icon = if level <= 0.0 {
-        theme::ICON_MUTE
-    } else {
-        theme::ICON_VOLUME
-    };
-    let bar_left = PADDING + VOLUME_ICON_SPACE;
-
-    div()
-        .flex()
-        .items_center()
-        .child(
-            div()
-                .w(px(VOLUME_ICON_SPACE))
-                .font_family(theme::ICON_FONT)
-                .text_size(px(14.0))
-                .text_color(color(theme::MUTED))
-                .child(icon),
-        )
-        .child(slider(
-            "volume",
-            level,
-            VOLUME_BAR_WIDTH,
-            cx.listener(move |popup, event: &MouseDownEvent, _, cx| {
-                let level = (f32::from(event.position.x) - bar_left) / VOLUME_BAR_WIDTH;
-                popup
-                    .player
-                    .update(cx, |player, cx| player.set_volume(level, cx));
-            }),
-        ))
-        .child(
-            div()
-                .w(px(VOLUME_LABEL_SPACE))
-                .text_right()
-                .text_size(px(11.0))
-                .text_color(color(theme::FAINT))
-                .child(format!("{}%", (level * 100.0).round() as i32)),
-        )
-}
-
-/// A thin bar with a generous hit area; clicks report window coordinates and the
-/// caller converts them, because every bar sits at a fixed horizontal offset.
-fn slider(
-    id: &'static str,
-    fraction: f32,
-    width: f32,
-    on_press: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
-) -> impl IntoElement {
-    let fraction = fraction.clamp(0.0, 1.0);
-    div()
-        .id(id)
-        .w(px(width))
-        .h(px(14.0))
-        .flex()
-        .items_center()
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, on_press)
-        .child(
-            div()
-                .w_full()
-                .h(px(4.0))
-                .rounded_full()
-                .bg(color(theme::TRACK))
-                .child(
-                    div()
-                        .w(px(width * fraction))
-                        .h_full()
-                        .rounded_full()
-                        .bg(color(theme::SELECTED)),
-                ),
-        )
 }
 
 fn format_time(duration: Duration) -> String {

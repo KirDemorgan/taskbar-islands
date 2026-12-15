@@ -6,6 +6,7 @@ mod island;
 mod media;
 mod player;
 mod popup;
+mod slider;
 mod taskbar;
 mod theme;
 
