@@ -2,6 +2,7 @@ use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use windows::Media::MediaPlaybackAutoRepeatMode;
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
@@ -30,6 +31,42 @@ pub struct NowPlaying {
     pub cover: Option<Arc<Vec<u8>>>,
     pub timeline: Option<Timeline>,
     pub volume: Option<f32>,
+    /// `None` when the player does not let others change it.
+    pub shuffle: Option<bool>,
+    pub repeat: Option<Repeat>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Repeat {
+    Off,
+    Track,
+    List,
+}
+
+impl Repeat {
+    pub fn next(self) -> Self {
+        match self {
+            Repeat::Off => Repeat::List,
+            Repeat::List => Repeat::Track,
+            Repeat::Track => Repeat::Off,
+        }
+    }
+
+    fn to_smtc(self) -> MediaPlaybackAutoRepeatMode {
+        match self {
+            Repeat::Off => MediaPlaybackAutoRepeatMode::None,
+            Repeat::Track => MediaPlaybackAutoRepeatMode::Track,
+            Repeat::List => MediaPlaybackAutoRepeatMode::List,
+        }
+    }
+
+    fn from_smtc(mode: MediaPlaybackAutoRepeatMode) -> Self {
+        match mode {
+            MediaPlaybackAutoRepeatMode::Track => Repeat::Track,
+            MediaPlaybackAutoRepeatMode::List => Repeat::List,
+            _ => Repeat::Off,
+        }
+    }
 }
 
 /// Playback position as reported by the player, captured at `captured_at`.
@@ -73,6 +110,8 @@ pub enum Command {
     Previous,
     Seek(Duration),
     SetVolume(f32),
+    SetShuffle(bool),
+    SetRepeat(Repeat),
 }
 
 /// Owns the SMTC connection on a dedicated MTA thread, because WinRT async
@@ -188,6 +227,8 @@ fn execute(session: &Session, app: &str, command: Command, volumes: &mut AppVolu
             let ticks = (position.as_secs_f64() * TICKS_PER_SECOND) as i64;
             session.TryChangePlaybackPositionAsync(ticks)
         }
+        Command::SetShuffle(active) => session.TryChangeShuffleActiveAsync(active),
+        Command::SetRepeat(mode) => session.TryChangeAutoRepeatModeAsync(mode.to_smtc()),
         Command::SetVolume(level) => {
             volumes.set_level(app, level);
             return;
@@ -204,7 +245,17 @@ fn read(
     volumes: &mut AppVolumes,
 ) -> windows::core::Result<NowPlaying> {
     let properties = session.TryGetMediaPropertiesAsync()?.join()?;
-    let playing = session.GetPlaybackInfo()?.PlaybackStatus()? == PlaybackStatus::Playing;
+    let info = session.GetPlaybackInfo()?;
+    let playing = info.PlaybackStatus()? == PlaybackStatus::Playing;
+    let controls = info.Controls()?;
+    let shuffle = controls
+        .IsShuffleEnabled()?
+        .then(|| info.IsShuffleActive().and_then(|value| value.Value()).unwrap_or(false));
+    let repeat = controls.IsRepeatEnabled()?.then(|| {
+        info.AutoRepeatMode()
+            .and_then(|value| value.Value())
+            .map_or(Repeat::Off, Repeat::from_smtc)
+    });
     let app = session.SourceAppUserModelId()?.to_string();
     let app_name = match previous {
         Some(previous) if previous.app == app => previous.app_name.clone(),
@@ -220,6 +271,8 @@ fn read(
         playing,
         cover: None,
         timeline: read_timeline(session, playing),
+        shuffle,
+        repeat,
     };
 
     now.cover = match previous {
