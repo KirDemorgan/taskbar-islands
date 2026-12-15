@@ -4,12 +4,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, Context, DispatchPhase, Div,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, BoxShadow, ElementId, Context, DispatchPhase, Div,
     Entity, FocusHandle, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
     MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
     Point, Render, ScrollEvent, Stateful, StatefulInteractiveElement, Styled, StyledImage,
     Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, canvas, div, ease_out_quint, img, linear_color_stop,
+    WindowKind, WindowOptions, canvas, div, ease_out_quint, img, quadratic, linear_color_stop,
     linear_gradient, point, px, size, svg,
 };
 
@@ -48,6 +48,7 @@ pub struct PlayerPopup {
     progress_track: SliderTrack,
     volume_track: SliderTrack,
     drag: Option<Drag>,
+    closing: bool,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -91,9 +92,9 @@ impl PlayerPopup {
 
         let subscriptions = vec![
             cx.observe(&player, |_, _, cx| cx.notify()),
-            cx.observe_window_activation(window, |popup, window, _| {
+            cx.observe_window_activation(window, |popup, window, cx| {
                 if !window.is_window_active() {
-                    popup.close(window);
+                    popup.close(window, cx);
                 }
             }),
         ];
@@ -120,19 +121,29 @@ impl PlayerPopup {
             progress_track: SliderTrack::default(),
             volume_track: SliderTrack::default(),
             drag: None,
+            closing: false,
             _subscriptions: subscriptions,
         }
     }
 
-    fn close(&self, window: &mut Window) {
+    pub fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.closing {
+            return;
+        }
+        self.closing = true;
         self.closed_at.set(Some(Instant::now()));
-        window.remove_window();
+        cx.notify();
+        cx.spawn_in(window, async move |_, cx| {
+            cx.background_executor().timer(theme::EXIT).await;
+            let _ = cx.update(|window, _| window.remove_window());
+        })
+        .detach();
     }
 
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let player = self.player.clone();
         match event.keystroke.key.as_str() {
-            "escape" => self.close(window),
+            "escape" => self.close(window, cx),
             "space" => player.update(cx, |player, cx| player.toggle(cx)),
             "left" => player.update(cx, |player, _| player.previous()),
             "right" => player.update(cx, |player, _| player.next()),
@@ -249,7 +260,12 @@ impl Render for PlayerPopup {
                 }
                 body.push(controls(&now, cx).into_any_element());
                 body.push(self.volume_row(volume, cx).into_any_element());
-                card(tint, hero(cover, &now).into_any_element(), body)
+                let hero = hero(cover, &now).with_animation(
+                    ElementId::named_usize("track", now.track_key()),
+                    Animation::new(theme::TRACK_CHANGE).with_easing(ease_out_quint()),
+                    |hero, delta| hero.opacity(delta).mt(px(6.0 * (1.0 - delta))),
+                );
+                card(tint, hero.into_any_element(), body)
             }
             None => card(
                 tint,
@@ -271,11 +287,19 @@ impl Render for PlayerPopup {
             .track_focus(&self.focus)
             .on_key_down(cx.listener(Self::on_key))
             .on_scroll(cx.listener(|popup, event, _, cx| popup.on_scroll(event, cx)))
-            .child(card.with_animation(
-                "enter",
-                Animation::new(theme::ENTER).with_easing(ease_out_quint()),
-                |card, delta| card.opacity(delta).mt(px(8.0 * (1.0 - delta))),
-            ))
+            .child(if self.closing {
+                card.with_animation(
+                    "exit",
+                    Animation::new(theme::EXIT).with_easing(quadratic),
+                    |card, delta| card.opacity(1.0 - delta).mt(px(8.0 * delta)),
+                )
+            } else {
+                card.with_animation(
+                    "enter",
+                    Animation::new(theme::ENTER).with_easing(ease_out_quint()),
+                    |card, delta| card.opacity(delta).mt(px(8.0 * (1.0 - delta))),
+                )
+            })
             .children(self.drag_listener(cx))
     }
 }
@@ -382,7 +406,7 @@ fn card(tint: Hsla, hero: AnyElement, body: Vec<AnyElement>) -> gpui::Div {
         .children(body)
 }
 
-fn hero(cover: Option<Arc<Image>>, now: &NowPlaying) -> impl IntoElement {
+fn hero(cover: Option<Arc<Image>>, now: &NowPlaying) -> Div {
     let line = |text: String, size: f32, tint: u32| {
         div()
             .w_full()

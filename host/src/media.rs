@@ -1,3 +1,4 @@
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -96,6 +97,13 @@ impl NowPlaying {
             (false, true) => self.artist.clone(),
             (true, true) => String::new(),
         }
+    }
+
+    /// Identifies the track, so views can restart their change animation when it differs.
+    pub fn track_key(&self) -> usize {
+        let mut hasher = DefaultHasher::new();
+        (&self.app, &self.title, &self.artist).hash(&mut hasher);
+        hasher.finish() as usize
     }
 
     pub fn same_track(&self, other: &NowPlaying) -> bool {

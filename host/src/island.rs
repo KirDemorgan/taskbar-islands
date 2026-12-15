@@ -3,6 +3,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use gpui::{
+    Animation, AnimationExt, ElementId, ease_out_quint,
     Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
     Render, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Window,
     svg,
@@ -43,7 +44,7 @@ impl Island {
     fn toggle_popup(&mut self, cx: &mut Context<Self>) {
         if let Some(handle) = self.popup.take() {
             if handle
-                .update(cx, |_, window, _| window.remove_window())
+                .update(cx, |popup, window, cx| popup.close(window, cx))
                 .is_ok()
             {
                 crate::log("popup closed from island");
@@ -94,6 +95,7 @@ impl Render for Island {
         };
         let playing = now.playing;
         let label = shorten(now.label());
+        let track = now.track_key();
 
         let cover = div()
             .relative()
@@ -135,15 +137,25 @@ impl Render for Island {
                 .cursor_pointer()
                 .flex()
                 .items_center()
-                .gap(px(9.0))
-                .child(cover)
                 .child(
                     div()
-                        .max_w(px(300.0))
-                        .truncate()
-                        .text_size(px(13.0))
-                        .text_color(color(if playing { theme::TEXT } else { theme::MUTED }))
-                        .child(label),
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .child(cover)
+                        .child(
+                            div()
+                                .max_w(px(300.0))
+                                .truncate()
+                                .text_size(px(13.0))
+                                .text_color(color(if playing { theme::TEXT } else { theme::MUTED }))
+                                .child(label),
+                        )
+                        .with_animation(
+                            ElementId::named_usize("island-track", track),
+                            Animation::new(theme::TRACK_CHANGE).with_easing(ease_out_quint()),
+                            |content, delta| content.opacity(delta).mt(px(4.0 * (1.0 - delta))),
+                        ),
                 )
                 .on_click(cx.listener(|island, _, _, cx| island.toggle_popup(cx)))
                 .on_mouse_down(

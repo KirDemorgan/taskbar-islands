@@ -33,6 +33,9 @@ pub mod icon {
 }
 
 pub const ENTER: Duration = Duration::from_millis(200);
+/// Leaving is quicker than appearing, as in the Linux bar.
+pub const EXIT: Duration = Duration::from_millis(120);
+pub const TRACK_CHANGE: Duration = Duration::from_millis(320);
 
 pub fn color(value: u32) -> Rgba {
     rgba(value)
