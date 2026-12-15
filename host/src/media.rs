@@ -1,25 +1,54 @@
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as SessionManager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as MediaProperties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as PlaybackStatus,
 };
 use windows::Storage::Streams::DataReader;
+use windows::Win32::System::SystemInformation::GetSystemTimePreciseAsFileTime;
 use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
+
+use crate::audio::AppVolumes;
 
 const POLL_PLAYING: Duration = Duration::from_millis(1000);
 const POLL_IDLE: Duration = Duration::from_millis(3000);
+const SETTLE_AFTER_COMMAND: Duration = Duration::from_millis(150);
+const TICKS_PER_SECOND: f64 = 10_000_000.0;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct NowPlaying {
     pub app: String,
+    pub app_name: String,
     pub title: String,
     pub artist: String,
+    pub album: String,
     pub playing: bool,
     pub cover: Option<Arc<Vec<u8>>>,
+    pub timeline: Option<Timeline>,
+    pub volume: Option<f32>,
+}
+
+/// Playback position as reported by the player, captured at `captured_at`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Timeline {
+    pub position: Duration,
+    pub duration: Duration,
+    pub captured_at: Instant,
+}
+
+impl Timeline {
+    pub fn position_now(&self, playing: bool) -> Duration {
+        let position = if playing {
+            self.position + self.captured_at.elapsed()
+        } else {
+            self.position
+        };
+        position.min(self.duration)
+    }
 }
 
 impl NowPlaying {
@@ -32,7 +61,7 @@ impl NowPlaying {
         }
     }
 
-    fn same_track(&self, other: &NowPlaying) -> bool {
+    pub fn same_track(&self, other: &NowPlaying) -> bool {
         self.app == other.app && self.title == other.title && self.artist == other.artist
     }
 }
@@ -41,6 +70,9 @@ impl NowPlaying {
 pub enum Command {
     TogglePlayPause,
     Next,
+    Previous,
+    Seek(Duration),
+    SetVolume(f32),
 }
 
 /// Owns the SMTC connection on a dedicated MTA thread, because WinRT async
@@ -84,11 +116,14 @@ fn run(state: Arc<Mutex<Option<NowPlaying>>>, commands: Receiver<Command>) {
         }
     };
 
+    let mut volumes = AppVolumes::default();
     let mut current: Option<NowPlaying> = None;
     loop {
         let followed = current.as_ref().map(|now| now.app.as_str());
         let session = choose_session(&manager, followed);
-        let next = session.as_ref().and_then(|s| read(s, current.as_ref()).ok());
+        let next = session
+            .as_ref()
+            .and_then(|s| read(s, current.as_ref(), &mut volumes).ok());
         if next != current {
             current = next.clone();
             if let Ok(mut slot) = state.lock() {
@@ -102,10 +137,10 @@ fn run(state: Arc<Mutex<Option<NowPlaying>>>, commands: Receiver<Command>) {
         };
         match commands.recv_timeout(interval) {
             Ok(command) => {
-                if let Some(session) = &session {
-                    execute(session, command);
+                if let (Some(session), Some(now)) = (&session, &current) {
+                    execute(session, &now.app, command, &mut volumes);
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(SETTLE_AFTER_COMMAND);
             }
             Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => return,
@@ -144,25 +179,47 @@ fn choose_session(manager: &SessionManager, followed: Option<&str>) -> Option<Se
         .or_else(|| manager.GetCurrentSession().ok())
 }
 
-fn execute(session: &Session, command: Command) {
+fn execute(session: &Session, app: &str, command: Command, volumes: &mut AppVolumes) {
     let result = match command {
         Command::TogglePlayPause => session.TryTogglePlayPauseAsync(),
         Command::Next => session.TrySkipNextAsync(),
+        Command::Previous => session.TrySkipPreviousAsync(),
+        Command::Seek(position) => {
+            let ticks = (position.as_secs_f64() * TICKS_PER_SECOND) as i64;
+            session.TryChangePlaybackPositionAsync(ticks)
+        }
+        Command::SetVolume(level) => {
+            volumes.set_level(app, level);
+            return;
+        }
     };
     if let Err(error) = result.and_then(|op| op.join()) {
         eprintln!("SMTC command {command:?} failed: {error}");
     }
 }
 
-fn read(session: &Session, previous: Option<&NowPlaying>) -> windows::core::Result<NowPlaying> {
+fn read(
+    session: &Session,
+    previous: Option<&NowPlaying>,
+    volumes: &mut AppVolumes,
+) -> windows::core::Result<NowPlaying> {
     let properties = session.TryGetMediaPropertiesAsync()?.join()?;
     let playing = session.GetPlaybackInfo()?.PlaybackStatus()? == PlaybackStatus::Playing;
+    let app = session.SourceAppUserModelId()?.to_string();
+    let app_name = match previous {
+        Some(previous) if previous.app == app => previous.app_name.clone(),
+        _ => crate::apps::display_name(&app).unwrap_or_else(|| app.clone()),
+    };
     let mut now = NowPlaying {
-        app: session.SourceAppUserModelId()?.to_string(),
+        volume: volumes.level(&app),
+        app,
+        app_name,
         title: properties.Title()?.to_string(),
         artist: properties.Artist()?.to_string(),
+        album: properties.AlbumTitle()?.to_string(),
         playing,
         cover: None,
+        timeline: read_timeline(session, playing),
     };
 
     now.cover = match previous {
@@ -174,9 +231,37 @@ fn read(session: &Session, previous: Option<&NowPlaying>) -> windows::core::Resu
     Ok(now)
 }
 
-fn read_cover(
-    properties: &windows::Media::Control::GlobalSystemMediaTransportControlsSessionMediaProperties,
-) -> windows::core::Result<Vec<u8>> {
+/// SMTC reports the position as of `LastUpdatedTime`; players update it only on
+/// seeks and state changes, so the time since then is added while playing.
+fn read_timeline(session: &Session, playing: bool) -> Option<Timeline> {
+    let timeline = session.GetTimelineProperties().ok()?;
+    let start = timeline.StartTime().ok()?.Duration;
+    let end = timeline.EndTime().ok()?.Duration;
+    let position = timeline.Position().ok()?.Duration;
+    let updated = timeline.LastUpdatedTime().ok()?.UniversalTime;
+    if end <= start {
+        return None;
+    }
+
+    let mut position_ticks = position - start;
+    if playing {
+        position_ticks += (now_ticks() - updated).max(0);
+    }
+    let to_duration = |ticks: i64| Duration::from_secs_f64(ticks.max(0) as f64 / TICKS_PER_SECOND);
+    let duration = to_duration(end - start);
+    Some(Timeline {
+        position: to_duration(position_ticks).min(duration),
+        duration,
+        captured_at: Instant::now(),
+    })
+}
+
+fn now_ticks() -> i64 {
+    let time = unsafe { GetSystemTimePreciseAsFileTime() };
+    ((time.dwHighDateTime as i64) << 32) | time.dwLowDateTime as i64
+}
+
+fn read_cover(properties: &MediaProperties) -> windows::core::Result<Vec<u8>> {
     let stream = properties.Thumbnail()?.OpenReadAsync()?.join()?;
     let size = stream.Size()? as u32;
     let reader = DataReader::CreateDataReader(&stream)?;

@@ -2254,8 +2254,10 @@ dependencies = [
 name = "islands"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "gpui",
  "gpui_platform",
+ "image",
  "raw-window-handle",
  "windows 0.62.2",
 ]

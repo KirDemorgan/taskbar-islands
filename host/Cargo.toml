@@ -4,8 +4,10 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+anyhow = "1"
 gpui = "0.3"
 gpui_platform = "0.3"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp", "gif", "bmp"] }
 raw-window-handle = "0.6"
 windows = { version = "0.62", features = [
     "Foundation",
@@ -13,6 +15,14 @@ windows = { version = "0.62", features = [
     "Media_Control",
     "Storage_Streams",
     "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Storage_EnhancedStorage",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
     "Win32_System_WinRT",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
