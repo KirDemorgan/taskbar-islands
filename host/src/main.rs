@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod apps;
+mod assets;
 mod audio;
 mod island;
 mod media;
@@ -47,7 +48,9 @@ fn main() {
     };
     log(&format!("taskbar {taskbar:?}"));
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
         let player = cx.new(Player::new);
         let taskbar_top = taskbar.screen_top() as f32;
         let options = WindowOptions {

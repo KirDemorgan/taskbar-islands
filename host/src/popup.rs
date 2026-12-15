@@ -4,24 +4,25 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, Entity, FocusHandle,
-    FontWeight, Image, InteractiveElement, IntoElement, KeyDownEvent, MouseButton,
-    DispatchPhase, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels, Point, Render, ScrollEvent,
-    StatefulInteractiveElement, Styled, StyledImage, Subscription, Task, Window,
-    WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind, WindowOptions, div,
-    canvas, ease_out_quint, img, linear_color_stop, linear_gradient, point, px, rgba, size,
+    Animation, AnimationExt, AnyElement, App, AppContext, Bounds, Context, DispatchPhase, Div,
+    Entity, FocusHandle, FontWeight, Hsla, Image, InteractiveElement, IntoElement, KeyDownEvent,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, ParentElement, Pixels,
+    Point, Render, ScrollEvent, Stateful, StatefulInteractiveElement, Styled, StyledImage,
+    Subscription, Task, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
+    WindowKind, WindowOptions, canvas, div, ease_out_quint, img, linear_color_stop,
+    linear_gradient, point, px, size, svg,
 };
 
-use crate::media::NowPlaying;
-use crate::slider::{SliderTrack, slider};
+use crate::media::{NowPlaying, Repeat};
 use crate::player::Player;
+use crate::slider::{SliderTrack, slider};
 use crate::theme::{self, color};
 
 pub const WIDTH: f32 = 340.0;
-pub const HEIGHT: f32 = 318.0;
-const PADDING: f32 = 18.0;
-const VOLUME_ICON_SPACE: f32 = 30.0;
-const VOLUME_LABEL_SPACE: f32 = 44.0;
+pub const HEIGHT: f32 = 500.0;
+const HERO_HEIGHT: f32 = 300.0;
+const RADIUS: f32 = 24.0;
+const PADDING: f32 = 22.0;
 const TICK: Duration = Duration::from_millis(500);
 const SCROLL_LINE: f32 = 20.0;
 
@@ -81,7 +82,6 @@ impl PlayerPopup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        crate::log("popup opened");
         let focus = cx.focus_handle();
         window.focus(&focus, cx);
         window.activate_window();
@@ -90,7 +90,6 @@ impl PlayerPopup {
             cx.observe(&player, |_, _, cx| cx.notify()),
             cx.observe_window_activation(window, |popup, window, _| {
                 if !window.is_window_active() {
-                    crate::log("popup lost activation, closing");
                     popup.close(window);
                 }
             }),
@@ -130,10 +129,7 @@ impl PlayerPopup {
     fn on_key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         let player = self.player.clone();
         match event.keystroke.key.as_str() {
-            "escape" => {
-                crate::log("popup closed by escape");
-                self.close(window);
-            }
+            "escape" => self.close(window),
             "space" => player.update(cx, |player, cx| player.toggle(cx)),
             "left" => player.update(cx, |player, _| player.previous()),
             "right" => player.update(cx, |player, _| player.next()),
@@ -151,6 +147,9 @@ impl PlayerPopup {
     }
 
     fn start_drag(&mut self, target: Target, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if target == Target::Volume && self.player.read(cx).volume().is_none() {
+            return;
+        }
         self.drag = Some(Drag {
             target,
             fraction: 0.0,
@@ -237,32 +236,29 @@ impl Render for PlayerPopup {
         let progress = player.progress();
         let volume = player.volume();
         let cover = player.cover();
-        let backdrop = player.backdrop();
+        let tint = player.tint().unwrap_or_else(|| color(theme::PANEL_BASE).into());
+
         let card = match now {
             Some(now) => {
-                let playing = now.playing;
-                let mut content = vec![header(cover, &now).into_any_element()];
+                let mut body = Vec::new();
                 if let Some((position, duration)) = progress {
-                    content.push(self.progress_section(position, duration, cx).into_any_element());
+                    body.push(self.progress_section(position, duration, cx).into_any_element());
                 }
-                content.push(controls(playing, cx).into_any_element());
-                if let Some(level) = volume {
-                    content.push(self.volume_row(level, cx).into_any_element());
-                }
-                card(backdrop, content)
+                body.push(controls(&now, cx).into_any_element());
+                body.push(self.volume_row(volume, cx).into_any_element());
+                card(tint, hero(cover, &now, tint).into_any_element(), body)
             }
             None => card(
-                None,
-                vec![
-                    div()
-                        .flex_1()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(color(theme::MUTED))
-                        .child("Ничего не играет")
-                        .into_any_element(),
-                ],
+                tint,
+                div()
+                    .h(px(HERO_HEIGHT))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(color(theme::MUTED))
+                    .child("Ничего не играет")
+                    .into_any_element(),
+                Vec::new(),
             ),
         };
 
@@ -304,7 +300,7 @@ impl PlayerPopup {
         div()
             .flex()
             .flex_col()
-            .gap(px(4.0))
+            .gap(px(2.0))
             .child(slider(
                 "progress",
                 fraction,
@@ -325,27 +321,23 @@ impl PlayerPopup {
             )
     }
 
-    fn volume_row(&self, level: f32, cx: &mut Context<Self>) -> impl IntoElement {
+    /// Windows drops a player's audio session after a while on pause; the row
+    /// then stays in place, dimmed, so the controls above it do not jump.
+    fn volume_row(&self, level: Option<f32>, cx: &mut Context<Self>) -> impl IntoElement {
+        let available = level.is_some();
         let dragged = self.dragged(Target::Volume);
-        let level = dragged.unwrap_or(level);
-        let icon = if level <= 0.0 {
-            theme::ICON_MUTE
+        let level = dragged.or(level).unwrap_or(0.0);
+        let low = if level <= 0.0 {
+            theme::icon::VOLUME_MUTE
         } else {
-            theme::ICON_VOLUME
+            theme::icon::VOLUME_LOW
         };
 
         div()
             .flex()
             .items_center()
-            .child(
-                div()
-                    .w(px(VOLUME_ICON_SPACE))
-                    .flex_none()
-                    .font_family(theme::ICON_FONT)
-                    .text_size(px(14.0))
-                    .text_color(color(theme::MUTED))
-                    .child(icon),
-            )
+            .gap(px(10.0))
+            .child(glyph(low, 16.0, theme::FAINT))
             .child(
                 div().flex_1().child(slider(
                     "volume",
@@ -357,71 +349,49 @@ impl PlayerPopup {
                     }),
                 )),
             )
-            .child(
-                div()
-                    .w(px(VOLUME_LABEL_SPACE))
-                    .flex_none()
-                    .text_right()
-                    .text_size(px(11.0))
-                    .text_color(color(theme::FAINT))
-                    .child(format!("{}%", (level * 100.0).round() as i32)),
-            )
+            .child(glyph(theme::icon::VOLUME_HIGH, 16.0, theme::FAINT))
+            .opacity(if available { 1.0 } else { 0.35 })
     }
 }
 
-fn card(backdrop: Option<Arc<Image>>, content: Vec<AnyElement>) -> gpui::Div {
-    let layers = div()
-        .absolute()
-        .inset_0()
-        .children(backdrop.map(|image| {
-            img(image)
-                .absolute()
-                .inset_0()
-                .size_full()
-                .object_fit(ObjectFit::Cover)
-        }))
-        .child(div().absolute().inset_0().bg(rgba(0x0000008c)))
-        .child(div().absolute().inset_0().bg(linear_gradient(
-            180.0,
-            linear_color_stop(rgba(0x0000000d), 0.0),
-            linear_color_stop(rgba(0x00000073), 1.0),
-        )));
-
+fn card(tint: Hsla, hero: AnyElement, body: Vec<AnyElement>) -> gpui::Div {
     div()
         .relative()
         .size_full()
-        .rounded(px(18.0))
+        .rounded(px(RADIUS))
         .overflow_hidden()
-        .bg(color(theme::GLASS_STRONG))
+        .bg(tint)
         .border_1()
-        .border_color(color(theme::RIM))
-        .child(layers)
+        .border_color(color(theme::EDGE))
         .child(
             div()
                 .relative()
                 .size_full()
-                .p(px(PADDING))
                 .flex()
                 .flex_col()
-                .gap(px(14.0))
-                .children(content),
+                .child(hero)
+                .child(
+                    div()
+                        .flex_1()
+                        .px(px(PADDING))
+                        .pt(px(16.0))
+                        .pb(px(PADDING))
+                        .flex()
+                        .flex_col()
+                        .justify_between()
+                        .children(body),
+                ),
         )
 }
 
-fn header(cover: Option<Arc<Image>>, now: &NowPlaying) -> impl IntoElement {
-    let cover = div()
-        .size(px(84.0))
-        .flex_none()
-        .rounded(px(12.0))
-        .overflow_hidden()
-        .bg(color(theme::STRONG))
-        .children(cover.map(|cover| {
-            img(cover)
-                .size(px(84.0))
-                .rounded(px(12.0))
-                .object_fit(ObjectFit::Cover)
-        }));
-
+/// The cover fills the top of the card and fades into the panel, with the
+/// track info laid over the faded part.
+fn hero(cover: Option<Arc<Image>>, now: &NowPlaying, tint: Hsla) -> impl IntoElement {
+    let fade = linear_gradient(
+        180.0,
+        linear_color_stop(tint.opacity(0.0), 0.0),
+        linear_color_stop(tint, 1.0),
+    );
     let line = |text: String, size: f32, tint: u32| {
         div()
             .w_full()
@@ -431,81 +401,152 @@ fn header(cover: Option<Arc<Image>>, now: &NowPlaying) -> impl IntoElement {
             .child(text)
     };
 
-    div().flex().gap(px(14.0)).items_center().child(cover).child(
-        div()
-            .flex_1()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .gap(px(3.0))
-            .child(line(now.app_name.clone(), 11.0, theme::FAINT))
-            .child(
-                line(now.title.clone(), 16.0, theme::TEXT).font_weight(FontWeight::SEMIBOLD),
-            )
-            .child(line(now.artist.clone(), 13.0, theme::MUTED))
-            .children((!now.album.is_empty()).then(|| line(now.album.clone(), 12.0, theme::FAINT))),
-    )
+    div()
+        .relative()
+        .w_full()
+        .h(px(HERO_HEIGHT))
+        .flex_none()
+        .children(cover.map(|cover| {
+            img(cover)
+                .absolute()
+                .inset_0()
+                .size_full()
+                .object_fit(ObjectFit::Cover)
+        }))
+        .child(
+            div()
+                .absolute()
+                .left_0()
+                .right_0()
+                .bottom_0()
+                .h(px(HERO_HEIGHT * 0.55))
+                .bg(fade),
+        )
+        .child(
+            div()
+                .absolute()
+                .left(px(PADDING))
+                .right(px(PADDING))
+                .bottom(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    line(now.app_name.to_uppercase(), 10.0, theme::MUTED)
+                        .font_weight(FontWeight::BOLD),
+                )
+                .child(line(now.title.clone(), 22.0, theme::TEXT).font_weight(FontWeight::BOLD))
+                .child(line(now.artist.clone(), 14.0, theme::SOFT)),
+        )
 }
 
-fn controls(playing: bool, cx: &mut Context<PlayerPopup>) -> impl IntoElement {
-    let button = |id: &'static str, icon: &'static str, diameter: f32, primary: bool| {
-        div()
-            .id(id)
-            .size(px(diameter))
-            .rounded_full()
-            .flex()
-            .items_center()
-            .justify_center()
-            .font_family(theme::ICON_FONT)
-            .text_size(px(diameter * 0.4))
-            .when_primary(primary)
-            .cursor_pointer()
-            .child(icon)
+fn controls(now: &NowPlaying, cx: &mut Context<PlayerPopup>) -> impl IntoElement {
+    let shuffle = toggle_button("shuffle", theme::icon::SHUFFLE, now.shuffle).on_click(
+        cx.listener(|popup, _, _, cx| popup.player.update(cx, |player, cx| player.toggle_shuffle(cx))),
+    );
+    let repeat_icon = match now.repeat {
+        Some(Repeat::Track) => theme::icon::REPEAT_ONE,
+        _ => theme::icon::REPEAT,
     };
+    let repeat = toggle_button(
+        "repeat",
+        repeat_icon,
+        now.repeat.map(|mode| mode != Repeat::Off),
+    )
+    .on_click(cx.listener(|popup, _, _, cx| {
+        popup.player.update(cx, |player, cx| player.cycle_repeat(cx))
+    }));
+
+    let play = div()
+        .id("toggle")
+        .size(px(56.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(color(theme::SELECTED))
+        .hover(|style| style.bg(color(theme::TEXT)))
+        .active(|style| style.bg(color(theme::PRESSED)))
+        .cursor_pointer()
+        .child(glyph(
+            if now.playing { theme::icon::PAUSE } else { theme::icon::PLAY },
+            22.0,
+            theme::ON_SELECTED,
+        ))
+        .on_click(cx.listener(|popup, _, _, cx| {
+            popup.player.update(cx, |player, cx| player.toggle(cx))
+        }));
 
     div()
         .flex()
         .items_center()
-        .justify_center()
-        .gap(px(22.0))
+        .justify_between()
+        .px(px(4.0))
+        .child(shuffle)
         .child(
-            button("previous", theme::ICON_PREVIOUS, 40.0, false).on_click(cx.listener(
+            round_button("previous", theme::icon::PREVIOUS, 44.0, 22.0).on_click(cx.listener(
                 |popup, _, _, cx| popup.player.update(cx, |player, _| player.previous()),
             )),
         )
+        .child(play)
         .child(
-            button(
-                "toggle",
-                if playing { theme::ICON_PAUSE } else { theme::ICON_PLAY },
-                56.0,
-                true,
-            )
-            .on_click(cx.listener(|popup, _, _, cx| {
-                popup.player.update(cx, |player, cx| player.toggle(cx))
-            })),
-        )
-        .child(
-            button("next", theme::ICON_NEXT, 40.0, false).on_click(cx.listener(
+            round_button("next", theme::icon::NEXT, 44.0, 22.0).on_click(cx.listener(
                 |popup, _, _, cx| popup.player.update(cx, |player, _| player.next()),
             )),
         )
+        .child(repeat)
 }
 
-trait PrimaryButton {
-    fn when_primary(self, primary: bool) -> Self;
+fn round_button(id: &'static str, icon: &'static str, diameter: f32, glyph_size: f32) -> Stateful<Div> {
+    div()
+        .id(id)
+        .size(px(diameter))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .hover(|style| style.bg(color(theme::STRONG)))
+        .active(|style| style.bg(color(theme::TRACK)))
+        .cursor_pointer()
+        .child(glyph(icon, glyph_size, theme::TEXT))
 }
 
-impl PrimaryButton for gpui::Stateful<gpui::Div> {
-    fn when_primary(self, primary: bool) -> Self {
-        if primary {
-            self.bg(color(theme::SELECTED))
-                .text_color(color(theme::ON_SELECTED))
-                .hover(|style| style.bg(color(theme::TEXT)))
-        } else {
-            self.text_color(color(theme::TEXT))
-                .hover(|style| style.bg(color(theme::STRONG)))
-        }
+/// Shuffle and repeat: dimmed when off, hidden-but-spaced when the player does
+/// not let other apps change them.
+fn toggle_button(id: &'static str, icon: &'static str, state: Option<bool>) -> Stateful<Div> {
+    let tint = match state {
+        Some(true) => theme::TEXT,
+        Some(false) => theme::FAINT,
+        None => theme::CLEAR,
+    };
+    let button = div()
+        .id(id)
+        .size(px(36.0))
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(glyph(icon, 17.0, tint))
+        .children((state == Some(true)).then(|| {
+            div()
+                .absolute()
+                .bottom(px(2.0))
+                .size(px(4.0))
+                .rounded_full()
+                .bg(color(theme::TEXT))
+        }));
+    if state.is_some() {
+        button
+            .relative()
+            .hover(|style| style.bg(color(theme::STRONG)))
+            .cursor_pointer()
+    } else {
+        button
     }
+}
+
+fn glyph(icon: &'static str, size: f32, tint: u32) -> impl IntoElement {
+    svg().path(icon).size(px(size)).flex_none().text_color(color(tint))
 }
 
 fn format_time(duration: Duration) -> String {

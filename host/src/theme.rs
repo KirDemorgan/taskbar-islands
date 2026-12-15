@@ -4,7 +4,6 @@ use gpui::{Rgba, rgba};
 
 pub const GLASS: u32 = 0x12121a29;
 pub const GLASS_HOVER: u32 = 0x12121a66;
-pub const GLASS_STRONG: u32 = 0x0f0f17e6;
 pub const RIM: u32 = 0xa6c8ff4d;
 pub const RIM_HOVER: u32 = 0xa6c8ffb3;
 pub const STRONG: u32 = 0xffffff1a;
@@ -15,13 +14,24 @@ pub const FAINT: u32 = 0xffffff5c;
 pub const SELECTED: u32 = 0xffffffe0;
 pub const ON_SELECTED: u32 = 0x000000ff;
 
-pub const ICON_FONT: &str = "Segoe Fluent Icons";
-pub const ICON_PREVIOUS: &str = "\u{E892}";
-pub const ICON_NEXT: &str = "\u{E893}";
-pub const ICON_PLAY: &str = "\u{E768}";
-pub const ICON_PAUSE: &str = "\u{E769}";
-pub const ICON_VOLUME: &str = "\u{E767}";
-pub const ICON_MUTE: &str = "\u{E74F}";
+pub const SOFT: u32 = 0xffffffc8;
+pub const CLEAR: u32 = 0xffffff00;
+pub const PRESSED: u32 = 0xffffffb0;
+pub const EDGE: u32 = 0xffffff14;
+pub const PANEL_BASE: u32 = 0x101014ff;
+
+pub mod icon {
+    pub const PLAY: &str = "icons/play.svg";
+    pub const PAUSE: &str = "icons/pause.svg";
+    pub const PREVIOUS: &str = "icons/previous.svg";
+    pub const NEXT: &str = "icons/next.svg";
+    pub const SHUFFLE: &str = "icons/shuffle.svg";
+    pub const REPEAT: &str = "icons/repeat.svg";
+    pub const REPEAT_ONE: &str = "icons/repeat-one.svg";
+    pub const VOLUME_MUTE: &str = "icons/volume-mute.svg";
+    pub const VOLUME_LOW: &str = "icons/volume-low.svg";
+    pub const VOLUME_HIGH: &str = "icons/volume-high.svg";
+}
 
 pub const ENTER: Duration = Duration::from_millis(200);
 

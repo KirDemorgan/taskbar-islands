@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Context, Entity, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement,
     Render, ScrollEvent, StatefulInteractiveElement, Styled, StyledImage, Window,
+    svg,
     WindowHandle, div, img, px,
 };
 
@@ -114,10 +115,7 @@ impl Render for Island {
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(theme::ICON_FONT)
-                    .text_size(px(10.0))
-                    .text_color(color(theme::TEXT))
-                    .child(theme::ICON_PAUSE)
+                    .child(svg().path(theme::icon::PAUSE).size(px(10.0)).text_color(color(theme::TEXT)))
             }));
 
         root.child(

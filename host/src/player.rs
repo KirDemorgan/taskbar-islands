@@ -1,8 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use gpui::{Context, Image, ImageFormat};
-use image::{DynamicImage, ImageFormat as CodecFormat};
+use gpui::{Context, Hsla, Image, ImageFormat, Rgba};
 
 use crate::media::{Command, Media, NowPlaying};
 
@@ -10,15 +9,13 @@ const REFRESH: Duration = Duration::from_millis(250);
 /// How long a value set from the UI wins over what SMTC reports, so sliders do
 /// not jump back while the player catches up.
 const OPTIMISTIC_HOLD: Duration = Duration::from_millis(1500);
-const BACKDROP_SIZE: u32 = 48;
-const BACKDROP_BLUR: f32 = 4.0;
 pub const VOLUME_STEP: f32 = 0.05;
 
 pub struct Player {
     media: Media,
     now: Option<NowPlaying>,
     cover: Option<Arc<Image>>,
-    backdrop: Option<Arc<Image>>,
+    tint: Option<Hsla>,
     pending_volume: Option<(f32, Instant)>,
     pending_seek: Option<(Duration, Instant)>,
 }
@@ -39,7 +36,7 @@ impl Player {
             media: Media::start(),
             now: None,
             cover: None,
-            backdrop: None,
+            tint: None,
             pending_volume: None,
             pending_seek: None,
         }
@@ -53,8 +50,9 @@ impl Player {
         self.cover.clone()
     }
 
-    pub fn backdrop(&self) -> Option<Arc<Image>> {
-        self.backdrop.clone()
+    /// A dark colour taken from the cover, for the parts of the UI around it.
+    pub fn tint(&self) -> Option<Hsla> {
+        self.tint
     }
 
     pub fn is_playing(&self) -> bool {
@@ -87,6 +85,24 @@ impl Player {
             now.playing = !now.playing;
         }
         self.media.send(Command::TogglePlayPause);
+        cx.notify();
+    }
+
+    pub fn toggle_shuffle(&mut self, cx: &mut Context<Self>) {
+        let Some(active) = self.now.as_mut().and_then(|now| now.shuffle.as_mut()) else {
+            return;
+        };
+        *active = !*active;
+        self.media.send(Command::SetShuffle(*active));
+        cx.notify();
+    }
+
+    pub fn cycle_repeat(&mut self, cx: &mut Context<Self>) {
+        let Some(mode) = self.now.as_mut().and_then(|now| now.repeat.as_mut()) else {
+            return;
+        };
+        *mode = mode.next();
+        self.media.send(Command::SetRepeat(*mode));
         cx.notify();
     }
 
@@ -139,7 +155,7 @@ impl Player {
         if cover_changed {
             let bytes = cover_bytes(&next);
             self.cover = bytes.map(|bytes| Arc::new(Image::from_bytes(image_format(bytes), bytes.to_vec())));
-            self.backdrop = bytes.and_then(blurred_backdrop);
+            self.tint = bytes.and_then(cover_tint);
         }
         if track_changed {
             self.pending_seek = None;
@@ -168,16 +184,23 @@ fn image_format(bytes: &[u8]) -> ImageFormat {
     }
 }
 
-/// GPUI has no blur filter, so the popup background is a tiny blurred copy of the
-/// cover that the renderer stretches.
-fn blurred_backdrop(bytes: &[u8]) -> Option<Arc<Image>> {
-    let blurred: DynamicImage = image::load_from_memory(bytes)
-        .ok()?
-        .thumbnail(BACKDROP_SIZE, BACKDROP_SIZE)
-        .fast_blur(BACKDROP_BLUR);
-    let mut png = Vec::new();
-    blurred
-        .write_to(&mut std::io::Cursor::new(&mut png), CodecFormat::Png)
-        .ok()?;
-    Some(Arc::new(Image::from_bytes(ImageFormat::Png, png)))
+
+const TINT_LIGHTNESS: f32 = 0.11;
+const TINT_SATURATION: f32 = 0.35;
+
+/// The average colour of the cover, darkened enough to keep white text readable on it.
+fn cover_tint(bytes: &[u8]) -> Option<Hsla> {
+    let average = image::load_from_memory(bytes).ok()?.thumbnail_exact(1, 1).to_rgb8();
+    let [r, g, b] = average.get_pixel(0, 0).0;
+    let color = Hsla::from(Rgba {
+        r: f32::from(r) / 255.0,
+        g: f32::from(g) / 255.0,
+        b: f32::from(b) / 255.0,
+        a: 1.0,
+    });
+    Some(Hsla {
+        s: color.s.min(TINT_SATURATION),
+        l: TINT_LIGHTNESS,
+        ..color
+    })
 }
